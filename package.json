@@ -1,0 +1,23 @@
+{
+  "name": "pg-manager",
+  "version": "1.0.0",
+  "description": "PG (paying guest) accommodation management system with auth, database and Razorpay payments",
+  "main": "server.js",
+  "engines": {
+    "node": ">=22.5.0"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js"
+  },
+  "dependencies": {
+    "bcryptjs": "^2.4.3",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "jsonwebtoken": "^9.0.2",
+    "nodemailer": "^9.0.3",
+    "razorpay": "^2.9.4",
+    "xlsx": "^0.18.5"
+  }
+}

@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sign in — PG Manager</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div class="login-wrap">
+  <div class="login-card">
+    <span class="mark">PG</span>
+    <h1>Sign in</h1>
+    <p class="sub">Admins and tenants both sign in here — you'll land on the right screen automatically.</p>
+    <p class="sub" style="margin-top:6px;"><a href="/reset-password.html" style="color:var(--ink-soft);">Forgot password?</a></p>
+    <div id="errorBox"></div>
+    <form id="loginForm">
+      <div class="field"><label>Email</label><input name="email" type="email" required autofocus></div>
+      <div class="field"><label>Password</label><input name="password" type="password" required></div>
+      <button class="btn" type="submit" style="width:100%;">Sign in</button>
+    </form>
+  </div>
+</div>
+<script src="/api.js"></script>
+<script>
+  document.getElementById('loginForm').addEventListener('submit', async (e)=>{
+    e.preventDefault();
+    const f = new FormData(e.target);
+    const errorBox = document.getElementById('errorBox');
+    errorBox.innerHTML = '';
+    try{
+      const res = await fetch('/api/auth/login', {
+        method:'POST', headers:{'Content-Type':'application/json'},
+        body: JSON.stringify({ email: f.get('email').trim(), password: f.get('password') })
+      });
+      const data = await res.json();
+      if(!res.ok){ throw new Error(data.error || 'Login failed'); }
+      Auth.setSession(data.token, data.role, data.name);
+      if(data.mustChangePassword){
+        window.location.href = data.role === 'admin' ? '/admin.html?changePassword=1' : '/tenant.html?changePassword=1';
+      } else {
+        window.location.href = data.role === 'admin' ? '/admin.html' : '/tenant.html';
+      }
+    }catch(err){
+      errorBox.innerHTML = '<div class="error-box">'+err.message+'</div>';
+    }
+  });
+</script>
+</body>
+</html>

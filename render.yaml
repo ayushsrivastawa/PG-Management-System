@@ -1,0 +1,40 @@
+services:
+  - type: web
+    name: pg-manager
+    env: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    envVars:
+      - key: NODE_VERSION
+        value: 22.5.0
+      - key: JWT_SECRET
+        generateValue: true
+      - key: APP_URL
+        value: https://your-app-name.onrender.com
+      - key: DATA_DIR
+        value: /var/data
+      - key: DB_PATH
+        value: /var/data/pg.sqlite
+      - key: ADMIN_EMAIL
+        value: admin@pg.local
+      - key: ADMIN_PASSWORD
+        value: changeme123
+      - key: RAZORPAY_KEY_ID
+        value: ""
+      - key: RAZORPAY_KEY_SECRET
+        value: ""
+      - key: RAZORPAY_WEBHOOK_SECRET
+        value: ""
+      - key: SMTP_HOST
+        value: ""
+      - key: SMTP_PORT
+        value: "587"
+      - key: SMTP_SECURE
+        value: "false"
+      - key: SMTP_USER
+        value: ""
+      - key: SMTP_PASS
+        value: ""
+      - key: SMTP_FROM
+        value: ""

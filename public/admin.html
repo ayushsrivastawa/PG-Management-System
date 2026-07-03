@@ -1,0 +1,632 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>PG Manager — Admin</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<div id="app"></div>
+<script src="/api.js"></script>
+<script>
+Auth.requireRole('admin');
+
+let state = { rooms:[], tenants:[], settings:{ pgName:'My PG', currency:'₹', dueDay:5, lateFee:0, waCode:'91' }, dashboard:null };
+let currentTab = 'dashboard';
+let paymentsMonth = new Date().toISOString().slice(0,7);
+let tenantFilter = 'active';
+
+function escapeHtml(s){ return String(s==null?'':s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+function fmt(n){ return state.settings.currency + Number(n||0).toLocaleString('en-IN',{maximumFractionDigits:0}); }
+function todayStr(){ return new Date().toISOString().slice(0,10); }
+function monthLabel(m){ const [y,mo]=m.split('-'); return new Date(Number(y),Number(mo)-1,1).toLocaleString('en-US',{month:'long',year:'numeric'}); }
+
+const TABS = [
+  {id:'dashboard', label:'Dashboard'}, {id:'rooms', label:'Rooms & beds'}, {id:'tenants', label:'Tenants'},
+  {id:'payments', label:'Rent & payments'}, {id:'electricity', label:'Electricity & bills'},
+  {id:'expenses', label:'Expenses'}, {id:'reports', label:'Reports & export'}, {id:'settings', label:'Settings'}
+];
+
+async function loadCore(){
+  const [rooms, tenants, settings, dashboard] = await Promise.all([
+    api('/admin/rooms'), api('/admin/tenants'), api('/admin/settings'), api('/admin/dashboard')
+  ]);
+  state.rooms = rooms; state.tenants = tenants; state.settings = settings; state.dashboard = dashboard;
+}
+
+function shell(){
+  const app = document.getElementById('app');
+  app.innerHTML = `
+    <div class="topbar">
+      <div class="brand"><span class="mark">PG</span>
+        <div><h1>${escapeHtml(state.settings.pgName)}</h1><div class="sub">Admin dashboard</div></div>
+      </div>
+      <div class="topbar-actions">
+        <span>${new Date().toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'})}</span>
+        <a href="#" onclick="Auth.logout();return false;" style="color:var(--ink-soft);">Sign out</a>
+      </div>
+    </div>
+    <nav class="tabs">${TABS.map(t=>`<button class="${t.id===currentTab?'active':''}" onclick="setTab('${t.id}')">${t.label}</button>`).join('')}</nav>
+    <div id="content"></div>
+    <div id="modal-root"></div>
+  `;
+}
+function setTab(id){ currentTab=id; renderContent(); }
+
+async function renderContent(){
+  const c = document.getElementById('content');
+  c.innerHTML = '<div class="empty">Loading…</div>';
+  try{
+    if(currentTab==='dashboard'){ state.dashboard = await api('/admin/dashboard'); c.innerHTML = renderDashboard(); }
+    else if(currentTab==='rooms'){ state.rooms = await api('/admin/rooms'); c.innerHTML = renderRooms(); }
+    else if(currentTab==='tenants'){ state.tenants = await api('/admin/tenants'); c.innerHTML = renderTenants(); }
+    else if(currentTab==='payments'){ state.tenants = await api('/admin/tenants'); c.innerHTML = await renderPayments(); }
+    else if(currentTab==='electricity'){ state.rooms = await api('/admin/rooms'); c.innerHTML = await renderElectricity(); }
+    else if(currentTab==='expenses'){ c.innerHTML = await renderExpenses(); }
+    else if(currentTab==='reports'){ c.innerHTML = await renderReports(); }
+    else if(currentTab==='settings'){ c.innerHTML = renderSettings(); }
+  }catch(err){ c.innerHTML = `<div class="empty"><div class="big">Couldn't load this tab</div>${err.message}</div>`; }
+}
+function openModal(html){ document.getElementById('modal-root').innerHTML = `<div class="modal-overlay" onclick="if(event.target===this) closeModal()"><div class="modal">${html}</div></div>`; }
+function closeModal(){ document.getElementById('modal-root').innerHTML=''; }
+
+/* ---------------- DASHBOARD ---------------- */
+function renderDashboard(){
+  const d = state.dashboard;
+  return `
+    <h2 class="section-title">Overview</h2>
+    <p class="section-sub">${new Date().toLocaleString('en-US',{month:'long',year:'numeric'})}</p>
+    <div class="stat-grid">
+      <div class="stat"><div class="num">${d.totalBeds}</div><div class="label">Total beds</div></div>
+      <div class="stat accent-brass"><div class="num">${d.occupied}</div><div class="label">Occupied</div></div>
+      <div class="stat accent-green"><div class="num">${d.vacant}</div><div class="label">Vacant</div></div>
+      <div class="stat"><div class="num">${d.activeTenants}</div><div class="label">Active tenants</div></div>
+      <div class="stat accent-green"><div class="num">${fmt(d.collectedThisMonth)}</div><div class="label">Collected this month</div></div>
+      <div class="stat accent-red"><div class="num">${fmt(d.totalOutstanding)}</div><div class="label">Total outstanding</div></div>
+      <div class="stat"><div class="num">${fmt(d.expensesThisMonth)}</div><div class="label">Expenses this month</div></div>
+      <div class="stat accent-red"><div class="num">${d.overdueCount}</div><div class="label">Tenants overdue</div></div>
+    </div>
+    ${state.rooms.length===0 && d.totalBeds===0 ? `
+      <div class="empty"><div class="big">Set up your first room</div>Add rooms and beds before registering tenants.
+      <div style="margin-top:14px;"><button class="btn" onclick="setTab('rooms')">Go to rooms & beds</button></div></div>
+    ` : `
+      <h2 class="section-title" style="margin-top:26px;">Overdue tenants</h2>
+      <p class="section-sub">Past the due day (${state.settings.dueDay} of the month) with a balance owed.</p>
+      ${d.overdueTenants.length===0 ? `<div class="empty">Nobody is overdue right now.</div>` : `
+      <div class="table-wrap"><table><thead><tr><th>Tenant</th><th>Balance</th><th>Phone</th><th></th></tr></thead><tbody>
+        ${d.overdueTenants.map(t=>`<tr>
+          <td>${escapeHtml(t.name)}</td>
+          <td class="num-cell" style="color:var(--red);font-weight:700;">${fmt(t.balance)}</td>
+          <td>${escapeHtml(t.phone||'—')}</td>
+          <td class="row" style="gap:6px;flex-wrap:nowrap;">
+            <button class="btn small secondary" onclick="openRecordPayment('${t.id}')">Record payment</button>
+            ${t.phone?`<button class="btn small ghost" onclick="sendWhatsAppReminder('${t.id}')">Remind</button>`:''}
+          </td>
+        </tr>`).join('')}
+      </tbody></table></div>`}
+    `}
+  `;
+}
+
+/* ---------------- ROOMS & BEDS ---------------- */
+function renderRooms(){
+  return `
+    <div class="row" style="margin-bottom:6px;">
+      <div><h2 class="section-title">Rooms & beds</h2><p class="section-sub">Rent per bed is set when you register a tenant — nothing here is fixed.</p></div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="openAddRoom()">+ Add room</button>
+    </div>
+    ${state.rooms.length===0 ? `<div class="empty"><div class="big">No rooms yet</div>Add your first room to get started.</div>` : `
+    <div class="room-grid">
+      ${state.rooms.map(r=>{
+        const occCount = r.beds.filter(b=>b.status==='occupied').length;
+        return `<div class="room-card">
+          <div class="room-head"><h3>${escapeHtml(r.name)}</h3><button class="btn ghost small" onclick="openEditRoom('${r.id}')">Edit</button></div>
+          <div class="sharing">${r.sharing}-sharing · ${occCount}/${r.beds.length} occupied</div>
+          <div class="bed-list">
+            ${r.beds.map(b=>`<div class="bed-tile ${b.status==='occupied'?'occ':'vac'}">
+              <div><div class="bed-name">${escapeHtml(b.name)}</div><div class="bed-tenant">${b.tenantId ? (state.tenants.find(t=>t.id===b.tenantId)||{}).name || 'Occupied' : 'Vacant'}</div></div>
+              <div class="bed-rent">${b.rent?fmt(b.rent):'—'}</div>
+            </div>`).join('')}
+          </div>
+        </div>`;
+      }).join('')}
+    </div>`}
+  `;
+}
+function openAddRoom(){
+  openModal(`<h3>Add room</h3>
+    <form onsubmit="return submitAddRoom(event)">
+      <div class="field"><label>Room name / number</label><input name="name" required></div>
+      <div class="field-row">
+        <div class="field"><label>Sharing type</label>
+          <select name="sharing" onchange="document.getElementById('bedCountField').value=this.value==='custom'?'':this.value">
+            <option value="2">2-sharing</option><option value="3">3-sharing</option><option value="4">4-sharing</option><option value="custom">Custom</option>
+          </select>
+        </div>
+        <div class="field"><label>Number of beds</label><input id="bedCountField" name="bedCount" type="number" min="1" max="20" value="2" required></div>
+      </div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Add room</button></div>
+    </form>`);
+}
+async function submitAddRoom(e){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try{
+    await api('/admin/rooms', { method:'POST', body: JSON.stringify({ name:f.get('name'), sharing:f.get('sharing'), bedCount:Number(f.get('bedCount')) }) });
+    closeModal(); showToast('Room added'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+async function openEditRoom(roomId){
+  const r = state.rooms.find(x=>x.id===roomId);
+  openModal(`<h3>Edit ${escapeHtml(r.name)}</h3>
+    <div class="field"><label>Room name</label><input id="editRoomName" value="${escapeHtml(r.name)}"></div>
+    <div class="field"><label>Beds</label></div>
+    ${r.beds.map(b=>`<div class="row" style="margin-bottom:8px;">
+      <input style="width:90px;" value="${escapeHtml(b.name)}" data-bed-id="${b.id}" class="bed-name-input">
+      <span class="badge ${b.status==='occupied'?'occupied':'vacant'}">${b.status}</span>
+      ${b.status==='vacant' ? `<button class="btn ghost small" onclick="deleteBed('${r.id}','${b.id}')">Remove</button>` : `<span class="hint">vacate tenant to remove</span>`}
+    </div>`).join('')}
+    <button class="btn ghost small" onclick="addBedToRoom('${r.id}')">+ Add another bed</button>
+    <div class="modal-close-row">
+      <button type="button" class="btn secondary" onclick="closeModal()">Close</button>
+      <button type="button" class="btn danger" onclick="deleteRoom('${r.id}')">Delete room</button>
+      <button type="button" class="btn" onclick="saveRoomEdits('${r.id}')">Save changes</button>
+    </div>`);
+}
+async function addBedToRoom(roomId){
+  try{ await api('/admin/rooms/'+roomId+'/beds', { method:'POST' }); state.rooms = await api('/admin/rooms'); openEditRoom(roomId); }
+  catch(err){ showToast(err.message, true); }
+}
+async function deleteBed(roomId, bedId){
+  try{ await api('/admin/beds/'+bedId, { method:'DELETE' }); state.rooms = await api('/admin/rooms'); openEditRoom(roomId); }
+  catch(err){ showToast(err.message, true); }
+}
+async function saveRoomEdits(roomId){
+  try{
+    await api('/admin/rooms/'+roomId, { method:'PATCH', body: JSON.stringify({ name: document.getElementById('editRoomName').value }) });
+    for(const inp of document.querySelectorAll('.bed-name-input')){
+      await api('/admin/beds/'+inp.dataset.bedId, { method:'PATCH', body: JSON.stringify({ name: inp.value }) });
+    }
+    closeModal(); showToast('Room updated'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+}
+async function deleteRoom(roomId){
+  try{ await api('/admin/rooms/'+roomId, { method:'DELETE' }); closeModal(); showToast('Room deleted'); renderContent(); }
+  catch(err){ showToast(err.message, true); }
+}
+
+/* ---------------- TENANTS ---------------- */
+function setTenantFilter(f){ tenantFilter=f; renderContent(); }
+let vacantBedsCache = [];
+function renderTenants(){
+  const list = state.tenants.filter(t=> tenantFilter==='all' ? true : t.status===tenantFilter);
+  vacantBedsCache = [];
+  state.rooms.forEach(r=>r.beds.forEach(b=>{ if(b.status==='vacant') vacantBedsCache.push({...b, roomId:r.id, roomName:r.name, sharing:r.sharing}); }));
+  return `
+    <div class="row" style="margin-bottom:6px;">
+      <div><h2 class="section-title">Tenants</h2><p class="section-sub">Register tenants against a vacant bed and set their rent.</p></div>
+      <div class="spacer"></div>
+      <button class="btn" onclick="openAddTenant()" ${vacantBedsCache.length===0?'disabled':''}>+ Register tenant</button>
+    </div>
+    <div class="tag-list">
+      <span class="tag ${tenantFilter==='active'?'active':''}" onclick="setTenantFilter('active')">Active</span>
+      <span class="tag ${tenantFilter==='vacated'?'active':''}" onclick="setTenantFilter('vacated')">Vacated</span>
+      <span class="tag ${tenantFilter==='all'?'active':''}" onclick="setTenantFilter('all')">All</span>
+    </div>
+    ${list.length===0 ? `<div class="empty">No tenants in this view.</div>` : `
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>Rent</th><th>Balance</th><th>Status</th><th></th></tr></thead><tbody>
+      ${list.map(t=>`<tr>
+        <td>${escapeHtml(t.name)}<div class="hint">${escapeHtml(t.phone||'')}</div></td>
+        <td class="num-cell">${fmt(t.rentAmount)}</td>
+        <td class="num-cell" style="${t.balance>0?'color:var(--red);font-weight:700;':''}">${fmt(t.balance)}</td>
+        <td>${t.status==='vacated' ? '<span class="badge vacant">vacated</span>' : (t.overdue?'<span class="badge overdue">overdue</span>':(t.balance>0?'<span class="badge pending">balance due</span>':'<span class="badge paid">clear</span>'))}</td>
+        <td><button class="btn ghost small" onclick="openTenantDetail('${t.id}')">View</button></td>
+      </tr>`).join('')}
+    </tbody></table></div>`}
+  `;
+}
+function openAddTenant(){
+  const vacantBeds = vacantBedsCache;
+  if(!vacantBeds.length){ showToast('No vacant beds available', true); return; }
+  openModal(`<h3>Register tenant</h3>
+    <form onsubmit="return submitAddTenant(event)">
+      <div class="field-row">
+        <div class="field"><label>Full name</label><input name="name" required></div>
+        <div class="field"><label>Phone</label><input name="phone" required></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>ID proof type</label><select name="idType"><option>Aadhaar</option><option>PAN</option><option>Passport</option><option>Voter ID</option><option>Other</option></select></div>
+        <div class="field"><label>ID number</label><input name="idNumber"></div>
+      </div>
+      <div class="field"><label>Bed</label>
+        <select name="bedId" required>
+          <option value="">Select a vacant bed…</option>
+          ${vacantBeds.map(b=>`<option value="${b.id}">${escapeHtml(b.roomName)} — Bed ${escapeHtml(b.name)} (${b.sharing}-sharing)</option>`).join('')}
+        </select>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>Monthly rent for this bed</label><input name="rentAmount" type="number" min="0" required></div>
+        <div class="field"><label>Security deposit</label><input name="deposit" type="number" min="0"></div>
+      </div>
+      <div class="field"><label>Join date</label><input name="joinDate" type="date" value="${todayStr()}" required></div>
+      <div class="field"><label>Tenant login email (optional — lets them view their own account)</label><input name="email" type="email" placeholder="tenant@example.com"></div>
+      <div class="hint">If you provide an email, a login is created automatically and a temporary password is shown to you once — share it with the tenant.</div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Register tenant</button></div>
+    </form>`);
+}
+async function submitAddTenant(e){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try{
+    const resp = await api('/admin/tenants', { method:'POST', body: JSON.stringify({
+      name:f.get('name'), phone:f.get('phone'), idType:f.get('idType'), idNumber:f.get('idNumber'),
+      bedId:f.get('bedId'), rentAmount:Number(f.get('rentAmount')), deposit:Number(f.get('deposit'))||0,
+      joinDate:f.get('joinDate'), email:f.get('email')
+    })});
+    closeModal();
+    if(resp.tenantLoginCreated){
+      openModal(`<h3>Tenant registered</h3>
+        <p>Share these login details with ${escapeHtml(f.get('name'))} so they can view their own account:</p>
+        <div class="card"><div><strong>Email:</strong> ${escapeHtml(resp.tenantLoginEmail)}</div><div><strong>Temporary password:</strong> ${escapeHtml(resp.tenantTempPassword)}</div></div>
+        <p class="hint">They'll be asked to set a new password on first login.</p>
+        <div class="modal-close-row"><button class="btn" onclick="closeModal()">Done</button></div>`);
+    } else {
+      showToast('Tenant registered');
+    }
+    renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+async function openTenantDetail(tenantId){
+  const detail = await api('/admin/tenants/'+tenantId);
+  const ledger = [
+    ...detail.charges.map(c=>({date:c.date, label:(c.type==='rent'?'Rent':c.type==='electricity'?'Electricity':c.type==='latefee'?'Late fee':'Charge')+(c.description?': '+c.description:'')+' ('+c.month+')', amount:Number(c.amount)})),
+    ...detail.payments.map(p=>({date:p.date, label:'Payment'+(p.mode?' — '+p.mode:'')+(p.status==='pending'?' (pending)':''), amount:-Number(p.amount)}))
+  ].sort((a,b)=>a.date.localeCompare(b.date));
+  openModal(`<h3>${escapeHtml(detail.name)}</h3>
+    <div class="hint" style="margin-bottom:14px;">${escapeHtml(detail.phone||'')} · ${detail.idType||''} ${escapeHtml(detail.idNumber||'')}</div>
+    <div class="field-row"><div class="field"><label>Monthly rent</label><div class="num-cell">${fmt(detail.rentAmount)}</div></div>
+    <div class="field"><label>Deposit</label><div class="num-cell">${fmt(detail.deposit)}</div></div></div>
+    <div style="margin-top:14px;border-top:1px solid var(--line);padding-top:12px;">
+      <label>Ledger</label>
+      ${ledger.length===0 ? `<div class="hint">No charges or payments yet.</div>` : ledger.map(l=>`<div class="ledger-row"><span>${l.date} — ${escapeHtml(l.label)}</span><span class="num-cell">${l.amount<0?'-':''}${fmt(Math.abs(l.amount))}</span></div>`).join('')}
+      <div class="ledger-row total"><span>Balance due</span><span class="num-cell" style="${detail.balance>0?'color:var(--red);':''}">${fmt(detail.balance)}</span></div>
+    </div>
+    <div class="modal-close-row">
+      <button type="button" class="btn secondary" onclick="closeModal()">Close</button>
+      ${detail.status==='active' ? `
+        <button type="button" class="btn ghost" onclick="openAddCharge('${detail.id}')">Add charge</button>
+        ${detail.phone?`<button type="button" class="btn ghost" onclick="sendWhatsAppReminder('${detail.id}')">WhatsApp reminder</button>`:''}
+        <button type="button" class="btn secondary" onclick="openRecordPayment('${detail.id}')">Record payment</button>
+        <button type="button" class="btn danger" onclick="openVacateTenant('${detail.id}')">Vacate</button>
+      ` : `<span class="badge vacant">Vacated on ${detail.vacateDate||''}</span>`}
+    </div>`);
+}
+function openVacateTenant(tenantId){
+  const t = state.tenants.find(x=>x.id===tenantId);
+  openModal(`<h3>Vacate ${escapeHtml(t.name)}</h3>
+    <p class="hint">This frees up their bed. Outstanding balance: <strong>${fmt(t.balance)}</strong></p>
+    <div class="field"><label>Vacate date</label><input id="vacateDate" type="date" value="${todayStr()}"></div>
+    <div class="field"><label>Deposit refunded</label><input id="depositRefund" type="number" min="0" value="${t.deposit}"></div>
+    <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="button" class="btn danger" onclick="confirmVacate('${t.id}')">Confirm vacate</button></div>`);
+}
+async function confirmVacate(tenantId){
+  try{
+    await api('/admin/tenants/'+tenantId+'/vacate', { method:'POST', body: JSON.stringify({
+      vacateDate: document.getElementById('vacateDate').value, depositRefunded: Number(document.getElementById('depositRefund').value)||0
+    })});
+    closeModal(); showToast('Tenant vacated'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+}
+function openAddCharge(tenantId){
+  openModal(`<h3>Add charge</h3>
+    <form onsubmit="return submitAddCharge(event,'${tenantId}')">
+      <div class="field"><label>Description</label><input name="description" placeholder="e.g. Maintenance, fine" required></div>
+      <div class="field-row"><div class="field"><label>Amount</label><input name="amount" type="number" min="0" required></div><div class="field"><label>Date</label><input name="date" type="date" value="${todayStr()}" required></div></div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Add charge</button></div>
+    </form>`);
+}
+async function submitAddCharge(e, tenantId){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try{
+    await api('/admin/tenants/'+tenantId+'/charges', { method:'POST', body: JSON.stringify({ description:f.get('description'), amount:Number(f.get('amount')), date:f.get('date') })});
+    closeModal(); showToast('Charge added'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+function openRecordPayment(tenantId){
+  const t = state.tenants.find(x=>x.id===tenantId) || {};
+  openModal(`<h3>Record payment${t.name?' — '+escapeHtml(t.name):''}</h3>
+    <form onsubmit="return submitRecordPayment(event,'${tenantId}')">
+      <div class="field-row"><div class="field"><label>Amount received</label><input name="amount" type="number" min="0" value="${t.balance>0?t.balance:''}" required></div><div class="field"><label>Date</label><input name="date" type="date" value="${todayStr()}" required></div></div>
+      <div class="field-row"><div class="field"><label>Mode</label><select name="mode"><option>Cash</option><option>UPI</option><option>Bank transfer</option><option>Card</option><option>Other</option></select></div>
+      <div class="field"><label>Note (optional)</label><input name="note"></div></div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Record payment</button></div>
+    </form>`);
+}
+async function submitRecordPayment(e, tenantId){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try{
+    const resp = await api('/admin/tenants/'+tenantId+'/payments', { method:'POST', body: JSON.stringify({ amount:Number(f.get('amount')), date:f.get('date'), mode:f.get('mode'), note:f.get('note') })});
+    closeModal(); showToast('Payment recorded');
+    printReceiptPrompt(tenantId, resp.id);
+    renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+
+/* ---------------- WHATSAPP REMINDERS ---------------- */
+function cleanPhone(p){ return String(p||'').replace(/\D/g,''); }
+function waLink(phone, message){
+  const cc = String(state.settings.waCode||'91').replace(/\D/g,'');
+  let digits = cleanPhone(phone);
+  if(digits.length===10) digits = cc+digits;
+  return 'https://wa.me/'+digits+'?text='+encodeURIComponent(message);
+}
+function sendWhatsAppReminder(tenantId){
+  const t = state.tenants.find(x=>x.id===tenantId);
+  if(!t || !t.phone){ showToast('No phone number saved for this tenant', true); return; }
+  const msg = `Hi ${t.name}, this is a reminder from ${state.settings.pgName}.\nMonthly rent: ${fmt(t.rentAmount)}\n${t.balance>0?'Outstanding balance: '+fmt(t.balance):'Your account is fully clear — thank you!'}\nThank you.`;
+  window.open(waLink(t.phone, msg), '_blank');
+}
+
+/* ---------------- RECEIPTS ---------------- */
+function printReceiptPrompt(tenantId, paymentId){
+  const t = state.tenants.find(x=>x.id===tenantId) || {};
+  openModal(`<h3>Payment recorded</h3><p>Would you like to print a receipt?</p>
+    <div class="modal-close-row"><button class="btn secondary" onclick="closeModal()">Skip</button><button class="btn" onclick="printReceipt('${tenantId}','${paymentId}');closeModal();">Print receipt</button></div>`);
+}
+async function printReceipt(tenantId, paymentId){
+  const detail = await api('/admin/tenants/'+tenantId);
+  const p = detail.payments.find(x=>x.id===paymentId) || detail.payments[detail.payments.length-1];
+  const receiptNo = 'RCT-' + (p.id||'').slice(-6).toUpperCase();
+  const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"><title>Receipt ${receiptNo}</title>
+    <style>body{font-family:Georgia,serif;max-width:480px;margin:40px auto;color:#202B45;padding:0 20px;}
+    .head{display:flex;justify-content:space-between;border-bottom:2px solid #202B45;padding-bottom:14px;margin-bottom:18px;}
+    table{width:100%;border-collapse:collapse;margin:18px 0;font-size:14px;} td{padding:8px 0;border-bottom:1px solid #ddd;}
+    td.val{text-align:right;font-weight:bold;} .total{font-size:17px;border-top:2px solid #202B45;padding-top:10px;}
+    .foot{margin-top:30px;font-size:11px;color:#888;text-align:center;} @media print{.no-print{display:none;}}</style></head>
+    <body><div class="head"><div><h1 style="font-size:20px;margin:0;">${escapeHtml(state.settings.pgName)}</h1><div style="color:#666;font-size:12px;">Rent payment receipt</div></div>
+    <div style="text-align:right;"><div style="color:#666;font-size:12px;">Receipt no.</div><div><strong>${receiptNo}</strong></div><div style="color:#666;font-size:12px;">${p.date}</div></div></div>
+    <table><tr><td>Received from</td><td class="val">${escapeHtml(detail.name)}</td></tr>
+    <tr><td>Payment mode</td><td class="val">${escapeHtml(p.mode||'')}</td></tr>
+    <tr><td class="total">Amount received</td><td class="val total">${fmt(p.amount)}</td></tr></table>
+    <p style="color:#666;">Balance remaining: <strong>${fmt(detail.balance)}</strong></p>
+    <div class="foot">Generated on ${todayStr()} · ${escapeHtml(state.settings.pgName)}</div>
+    <div class="no-print" style="text-align:center;margin-top:24px;"><button onclick="window.print()" style="padding:10px 20px;">Print / Save as PDF</button></div></body></html>`;
+  const win = window.open('', '_blank'); win.document.write(html); win.document.close();
+}
+
+/* ---------------- PAYMENTS TAB ---------------- */
+async function renderPayments(){
+  const active = state.tenants.filter(t=>t.status==='active');
+  const generated = active.filter(t=>t._rentGenerated).length;
+  return `
+    <div class="row" style="margin-bottom:6px;"><div><h2 class="section-title">Rent & payments</h2><p class="section-sub">Generate the month's rent, then record payments as they arrive.</p></div>
+      <div class="spacer"></div>
+      <input type="month" value="${paymentsMonth}" style="width:auto;" onchange="paymentsMonth=this.value; renderContent();">
+    </div>
+    <div class="row" style="margin-bottom:16px;">
+      <button class="btn" onclick="generateMonthRent()">Generate rent for ${monthLabel(paymentsMonth)}</button>
+      ${Number(state.settings.lateFee)>0 ? `<button class="btn ghost" onclick="applyLateFees()">Apply late fee to overdue tenants</button>` : ''}
+    </div>
+    ${active.length===0 ? `<div class="empty">No active tenants yet.</div>` : `
+    <div class="table-wrap"><table><thead><tr><th>Tenant</th><th>Balance</th><th>Status</th><th></th></tr></thead><tbody>
+      ${active.map(t=>`<tr>
+        <td>${escapeHtml(t.name)}</td>
+        <td class="num-cell" style="${t.balance>0?'color:var(--red);font-weight:700;':''}">${fmt(t.balance)}</td>
+        <td>${t.overdue?'<span class="badge overdue">overdue</span>':(t.balance>0?'<span class="badge pending">due</span>':'<span class="badge paid">clear</span>')}</td>
+        <td class="row" style="gap:6px;flex-wrap:nowrap;">
+          <button class="btn small secondary" onclick="openRecordPayment('${t.id}')">Record payment</button>
+          ${t.phone?`<button class="btn small ghost" onclick="sendWhatsAppReminder('${t.id}')">Remind</button>`:''}
+        </td>
+      </tr>`).join('')}
+    </tbody></table></div>`}
+  `;
+}
+async function generateMonthRent(){
+  try{ const r = await api('/admin/rent/generate', { method:'POST', body: JSON.stringify({ month: paymentsMonth }) });
+    showToast(r.generated>0 ? `Rent generated for ${r.generated} tenant(s)` : 'Rent already generated for everyone'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+}
+async function applyLateFees(){
+  try{ const r = await api('/admin/late-fees/apply', { method:'POST', body: JSON.stringify({ month: paymentsMonth }) });
+    showToast(r.applied>0 ? `Late fee applied to ${r.applied} tenant(s)` : 'Already applied this month'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+}
+
+/* ---------------- ELECTRICITY ---------------- */
+async function renderElectricity(){
+  const bills = await api('/admin/electricity');
+  const grouped = {};
+  bills.forEach(b=>{ const key=b.bill_group||b.id; if(!grouped[key]) grouped[key]={month:b.month, roomId:b.room_id, total:0, items:[]}; grouped[key].total+=Number(b.amount); grouped[key].items.push(b); });
+  const groups = Object.values(grouped).sort((a,b)=>b.month.localeCompare(a.month));
+  return `
+    <div class="row" style="margin-bottom:6px;"><div><h2 class="section-title">Electricity & utility bills</h2><p class="section-sub">Split a room's total bill across its current tenants.</p></div>
+      <div class="spacer"></div><button class="btn" onclick="openAddElectricityBill()" ${state.rooms.length===0?'disabled':''}>+ Add bill</button></div>
+    ${groups.length===0 ? `<div class="empty">No electricity bills recorded yet.</div>` : `
+    <div class="table-wrap"><table><thead><tr><th>Month</th><th>Room</th><th>Total</th><th>Split across</th></tr></thead><tbody>
+      ${groups.map(g=>{ const room=state.rooms.find(r=>r.id===g.roomId); return `<tr>
+        <td>${monthLabel(g.month)}</td><td>${room?escapeHtml(room.name):'—'}</td><td class="num-cell">${fmt(g.total)}</td>
+        <td>${g.items.map(i=>{ const t=state.tenants.find(x=>x.id===i.tenant_id); return escapeHtml(t?t.name:'?')+' ('+fmt(i.amount)+')'; }).join(', ')}</td>
+      </tr>`; }).join('')}
+    </tbody></table></div>`}
+  `;
+}
+function openAddElectricityBill(){
+  openModal(`<h3>Add electricity bill</h3>
+    <form onsubmit="return submitAddElectricityBill(event)">
+      <div class="field-row">
+        <div class="field"><label>Room</label><select name="roomId" required onchange="recalcElecSplit()"><option value="">Select room…</option>${state.rooms.map(r=>`<option value="${r.id}">${escapeHtml(r.name)}</option>`).join('')}</select></div>
+        <div class="field"><label>Month</label><input name="month" type="month" value="${paymentsMonth}" required></div>
+      </div>
+      <div class="field-row">
+        <div class="field"><label>Total bill amount</label><input id="elecTotal" name="total" type="number" min="0" required oninput="recalcElecSplit()"></div>
+        <div class="field"><label>Split method</label><select name="splitMethod" id="elecSplitMethod" onchange="recalcElecSplit()"><option value="equal">Split equally</option><option value="manual">Enter manually</option></select></div>
+      </div>
+      <div id="elecTenantSplit" class="hint">Select a room to see its current tenants.</div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Save bill</button></div>
+    </form>`);
+}
+function recalcElecSplit(){
+  const form = document.querySelector('#modal-root form'); if(!form) return;
+  const roomId = form.roomId.value; const total = Number(document.getElementById('elecTotal').value)||0;
+  const method = document.getElementById('elecSplitMethod').value; const div = document.getElementById('elecTenantSplit');
+  if(!roomId){ div.innerHTML='Select a room to see its current tenants.'; return; }
+  const room = state.rooms.find(r=>r.id===roomId);
+  const occupants = room.beds.filter(b=>b.status==='occupied').map(b=>state.tenants.find(t=>t.id===b.tenantId)).filter(Boolean);
+  if(occupants.length===0){ div.innerHTML='<div class="hint">This room has no active tenants.</div>'; return; }
+  if(method==='equal'){
+    const share = total/occupants.length;
+    div.innerHTML = '<label>Split preview</label>' + occupants.map(o=>`<div class="ledger-row"><span>${escapeHtml(o.name)}</span><span class="num-cell">${fmt(Math.round(share))}</span></div>`).join('');
+  } else {
+    div.innerHTML = '<label>Enter the amount for each tenant</label>' + occupants.map(o=>`<div class="field-row" style="align-items:center;"><span style="flex:1;font-size:13px;">${escapeHtml(o.name)}</span><input type="number" min="0" class="manual-share" data-tenant="${o.id}" style="width:120px;" placeholder="0"></div>`).join('');
+  }
+}
+async function submitAddElectricityBill(e){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  const roomId = f.get('roomId'); const method = f.get('splitMethod');
+  const manualShares = {};
+  document.querySelectorAll('.manual-share').forEach(inp=>{ if(Number(inp.value)>0) manualShares[inp.dataset.tenant]=Number(inp.value); });
+  try{
+    await api('/admin/electricity', { method:'POST', body: JSON.stringify({ roomId, month:f.get('month'), total:Number(f.get('total')), splitMethod:method, manualShares }) });
+    closeModal(); showToast('Electricity bill added'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+
+/* ---------------- EXPENSES ---------------- */
+async function renderExpenses(){
+  const list = await api('/admin/expenses');
+  const total = list.reduce((s,e)=>s+Number(e.amount),0);
+  return `
+    <div class="row" style="margin-bottom:6px;"><div><h2 class="section-title">Expenses</h2><p class="section-sub">Track what you spend running the PG.</p></div>
+      <div class="spacer"></div><button class="btn" onclick="openAddExpense()">+ Add expense</button></div>
+    <div class="stat-grid" style="max-width:260px;margin-bottom:18px;"><div class="stat"><div class="num">${fmt(total)}</div><div class="label">Total recorded</div></div></div>
+    ${list.length===0 ? `<div class="empty">No expenses recorded yet.</div>` : `
+    <div class="table-wrap"><table><thead><tr><th>Date</th><th>Category</th><th>Note</th><th>Amount</th><th></th></tr></thead><tbody>
+      ${list.map(ex=>`<tr><td>${ex.date}</td><td>${escapeHtml(ex.category)}</td><td>${escapeHtml(ex.note||'')}</td><td class="num-cell">${fmt(ex.amount)}</td>
+      <td><button class="btn ghost small" onclick="deleteExpense('${ex.id}')">Delete</button></td></tr>`).join('')}
+    </tbody></table></div>`}
+  `;
+}
+function openAddExpense(){
+  openModal(`<h3>Add expense</h3>
+    <form onsubmit="return submitAddExpense(event)">
+      <div class="field-row"><div class="field"><label>Category</label><select name="category"><option>Electricity board payment</option><option>Water</option><option>Staff salary</option><option>Maintenance</option><option>Groceries / mess</option><option>Other</option></select></div>
+      <div class="field"><label>Amount</label><input name="amount" type="number" min="0" required></div></div>
+      <div class="field-row"><div class="field"><label>Date</label><input name="date" type="date" value="${todayStr()}" required></div><div class="field"><label>Note</label><input name="note"></div></div>
+      <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Cancel</button><button type="submit" class="btn">Add expense</button></div>
+    </form>`);
+}
+async function submitAddExpense(e){
+  e.preventDefault(); const f = new FormData(e.target);
+  try{ await api('/admin/expenses', { method:'POST', body: JSON.stringify({ category:f.get('category'), amount:Number(f.get('amount')), date:f.get('date'), note:f.get('note') })});
+    closeModal(); showToast('Expense added'); renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+async function deleteExpense(id){ try{ await api('/admin/expenses/'+id, { method:'DELETE' }); renderContent(); }catch(err){ showToast(err.message, true); } }
+
+/* ---------------- REPORTS ---------------- */
+async function renderReports(){
+  const d = state.dashboard || await api('/admin/dashboard');
+  return `
+    <h2 class="section-title">Reports & export</h2>
+    <p class="section-sub">Download your records or send bulk WhatsApp reminders.</p>
+    <div class="row" style="gap:14px;margin-bottom:26px;flex-wrap:wrap;">
+      <div class="card" style="flex:1;min-width:220px;"><h3 style="font-family:var(--font-display);font-size:16px;margin:0 0 6px;">Excel export</h3>
+        <p class="hint" style="margin-bottom:12px;">Downloads tenants, rooms & beds, charges, payments and expenses as one workbook.</p>
+        <button class="btn" onclick="exportToExcel()">Export to Excel</button></div>
+      <div class="card" style="flex:1;min-width:220px;"><h3 style="font-family:var(--font-display);font-size:16px;margin:0 0 6px;">WhatsApp reminders</h3>
+        <p class="hint" style="margin-bottom:12px;">${d.overdueCount} tenant(s) currently overdue.</p>
+        <button class="btn" onclick="remindAllOverdue()" ${d.overdueCount===0?'disabled':''}>Remind overdue tenants</button></div>
+    </div>
+  `;
+}
+function exportToExcel(){ fetchExport(); }
+async function fetchExport(){
+  try{
+    const res = await fetch('/api/admin/export', { headers: { 'Authorization': 'Bearer '+Auth.getToken() } });
+    if(!res.ok) throw new Error('Export failed');
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a'); a.href = url; a.download = 'pg-export.xlsx'; a.click();
+    URL.revokeObjectURL(url);
+  }catch(err){ showToast(err.message, true); }
+}
+function remindAllOverdue(){
+  const list = state.dashboard.overdueTenants.filter(t=>t.phone);
+  if(list.length===0){ showToast('No overdue tenants with a phone number', true); return; }
+  openModal(`<h3>Remind overdue tenants</h3><p class="hint">WhatsApp requires sending one at a time.</p>
+    <div class="bed-list">${list.map(t=>`<div class="bed-tile occ"><div><div class="bed-name">${escapeHtml(t.name)}</div><div class="bed-tenant">${fmt(t.balance)} due</div></div><button class="btn small secondary" onclick="sendWhatsAppReminder('${t.id}')">Open WhatsApp</button></div>`).join('')}</div>
+    <div class="modal-close-row"><button type="button" class="btn secondary" onclick="closeModal()">Close</button></div>`);
+}
+
+/* ---------------- SETTINGS ---------------- */
+function renderSettings(){
+  const s = state.settings;
+  return `
+    <h2 class="section-title">Settings</h2>
+    <div class="card" style="max-width:460px;margin-bottom:18px;">
+      <form onsubmit="return submitSettings(event)">
+        <div class="field"><label>PG name</label><input name="pgName" value="${escapeHtml(s.pg_name||s.pgName)}" required></div>
+        <div class="field-row"><div class="field"><label>Currency symbol</label><input name="currency" value="${escapeHtml(s.currency)}" required></div>
+        <div class="field"><label>Rent due day</label><input name="dueDay" type="number" min="1" max="28" value="${s.due_day||s.dueDay}" required></div></div>
+        <div class="field-row"><div class="field"><label>Late fee (0 to disable)</label><input name="lateFee" type="number" min="0" value="${s.late_fee!==undefined?s.late_fee:s.lateFee}"></div>
+        <div class="field"><label>WhatsApp country code</label><input name="waCode" value="${escapeHtml(s.wa_code||s.waCode||'91')}"></div></div>
+        <div class="modal-close-row" style="margin-top:6px;"><button type="submit" class="btn">Save settings</button></div>
+      </form>
+    </div>
+    <div class="card" style="max-width:460px;">
+      <h3 style="font-family:var(--font-display);font-size:16px;margin:0 0 10px;">Change your password</h3>
+      <form onsubmit="return submitChangePassword(event)">
+        <div class="field"><label>Current password</label><input name="currentPassword" type="password" required></div>
+        <div class="field"><label>New password</label><input name="newPassword" type="password" minlength="6" required></div>
+        <div class="modal-close-row" style="margin-top:6px;"><button type="submit" class="btn secondary">Update password</button></div>
+      </form>
+    </div>
+  `;
+}
+async function submitSettings(e){
+  e.preventDefault(); const f = new FormData(e.target);
+  try{
+    await api('/admin/settings', { method:'PATCH', body: JSON.stringify({ pgName:f.get('pgName'), currency:f.get('currency'), dueDay:Number(f.get('dueDay')), lateFee:Number(f.get('lateFee'))||0, waCode:f.get('waCode') })});
+    showToast('Settings saved'); state.settings = await api('/admin/settings'); shell(); renderContent();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+async function submitChangePassword(e){
+  e.preventDefault(); const f = new FormData(e.target);
+  try{
+    await api('/auth/change-password', { method:'POST', body: JSON.stringify({ currentPassword:f.get('currentPassword'), newPassword:f.get('newPassword') })});
+    showToast('Password updated'); e.target.reset();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+
+/* ---------------- INIT ---------------- */
+(async function init(){
+  document.getElementById('app').innerHTML = '<div class="empty" style="padding-top:80px;">Loading…</div>';
+  try{
+    await loadCore();
+    shell();
+    if(new URLSearchParams(location.search).get('changePassword')==='1'){
+      setTab('settings');
+      showToast('Please set a new password in Settings');
+    } else {
+      renderContent();
+    }
+  }catch(err){
+    document.getElementById('app').innerHTML = '<div class="empty" style="padding-top:80px;"><div class="big">Could not load dashboard</div>'+err.message+'</div>';
+  }
+})();
+</script>
+</body>
+</html>

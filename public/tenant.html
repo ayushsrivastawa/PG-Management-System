@@ -1,0 +1,171 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My PG account</title>
+<link rel="stylesheet" href="/styles.css">
+<script src="https://checkout.razorpay.com/v1/checkout.js"></script>
+</head>
+<body>
+<div id="app"></div>
+<script src="/api.js"></script>
+<script>
+Auth.requireRole('tenant');
+let me = null, ledger = null, pgSettings = { pgName:'My PG', currency:'₹' };
+
+function fmt(n){ return pgSettings.currency + Number(n||0).toLocaleString('en-IN',{maximumFractionDigits:0}); }
+
+async function loadAll(){
+  pgSettings = await api('/tenant/settings');
+  me = await api('/tenant/me');
+  ledger = await api('/tenant/ledger');
+  render();
+}
+
+function openChangePasswordModal(){
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" onclick="if(event.target===this) closeModal()"><div class="modal">
+      <h3>Change your password</h3>
+      <form onsubmit="return submitChangePassword(event)">
+        <div class="field"><label>Current password</label><input name="currentPassword" type="password" required></div>
+        <div class="field"><label>New password</label><input name="newPassword" type="password" minlength="6" required></div>
+        <div class="modal-close-row">
+          <button type="button" class="btn secondary" onclick="closeModal()">Cancel</button>
+          <button type="submit" class="btn">Update password</button>
+        </div>
+      </form>
+    </div></div>
+  `;
+}
+
+async function submitChangePassword(e){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  try{
+    await api('/auth/change-password', { method:'POST', body: JSON.stringify({ currentPassword:f.get('currentPassword'), newPassword:f.get('newPassword') }) });
+    closeModal();
+    showToast('Password updated');
+    e.target.reset();
+  }catch(err){ showToast(err.message, true); }
+  return false;
+}
+
+function render(){
+  const app = document.getElementById('app');
+  const rows = [
+    ...ledger.charges.map(c=>({date:c.date, label:(c.type==='rent'?'Rent':c.type==='electricity'?'Electricity':c.type==='latefee'?'Late fee':'Charge')+(c.description?': '+c.description:'')+' ('+c.month+')', amount:Number(c.amount)})),
+    ...ledger.payments.map(p=>({date:p.date, label:'Payment'+(p.mode?' — '+p.mode:'')+(p.status==='pending'?' (pending confirmation)':''), amount:-Number(p.amount)}))
+  ].sort((a,b)=>a.date.localeCompare(b.date));
+
+  app.innerHTML = `
+    <div id="content" style="max-width:640px;margin:0 auto;padding:0 20px 60px;">
+      <div class="topbar" style="border-bottom:2px solid var(--ink);">
+        <div class="brand">
+          <span class="mark">PG</span>
+          <div><h1>${pgSettings.pgName}</h1><div class="sub">Your account</div></div>
+        </div>
+        <div class="topbar-actions">
+          ${me.name} &nbsp;·&nbsp; <button class="btn small secondary" onclick="openChangePasswordModal();return false;">Change password</button> &nbsp;·&nbsp;
+          <a href="#" onclick="Auth.logout();return false;" style="color:var(--ink-soft);">Sign out</a>
+        </div>
+      </div>
+
+      <div class="stat-grid" style="grid-template-columns:1fr 1fr;">
+        <div class="stat"><div class="num">${fmt(me.rentAmount)}</div><div class="label">Monthly rent</div></div>
+        <div class="stat ${me.balance>0?'accent-red':'accent-green'}"><div class="num">${fmt(me.balance)}</div><div class="label">Balance due</div></div>
+      </div>
+
+      <div class="card" style="margin-bottom:22px;">
+        <div class="row" style="margin-bottom:2px;">
+          <div><strong>Room ${me.roomName||''}</strong> ${me.bedName?'/ Bed '+me.bedName:''}</div>
+          <div class="spacer"></div>
+          ${me.overdue ? '<span class="badge overdue">overdue</span>' : (me.balance>0?'<span class="badge pending">balance due</span>':'<span class="badge paid">clear</span>')}
+        </div>
+        <div class="hint">Joined ${me.joinDate} · Deposit ${fmt(me.deposit)}</div>
+      </div>
+
+      <div class="row" style="margin-bottom:18px;gap:10px;">
+        ${me.balance > 0 ? `<button class="btn" onclick="payNow(${me.balance}, 'rent')">Pay ${fmt(me.balance)} now</button>` : ''}
+        <button class="btn secondary" onclick="openCustomPay()">Pay a different amount</button>
+      </div>
+
+      <h2 class="section-title">Payment & charge history</h2>
+      ${rows.length===0 ? `<div class="empty">No history yet.</div>` : `
+      <div class="table-wrap"><table>
+        <thead><tr><th>Date</th><th>Description</th><th>Amount</th></tr></thead>
+        <tbody>
+          ${rows.map(r=>`<tr><td>${r.date}</td><td>${r.label}</td><td class="num-cell" style="${r.amount<0?'color:var(--green);':''}">${r.amount<0?'-':''}${fmt(Math.abs(r.amount))}</td></tr>`).join('')}
+        </tbody>
+      </table></div>`}
+    </div>
+    <div id="modal-root"></div>
+  `;
+}
+
+function openCustomPay(){
+  document.getElementById('modal-root').innerHTML = `
+    <div class="modal-overlay" onclick="if(event.target===this) closeModal()"><div class="modal">
+      <h3>Pay a custom amount</h3>
+      <form onsubmit="return submitCustomPay(event)">
+        <div class="field"><label>Amount</label><input name="amount" type="number" min="1" required></div>
+        <div class="field"><label>What's this for?</label>
+          <select name="purpose"><option value="rent">Rent</option><option value="deposit">Security deposit</option><option value="other">Other</option></select>
+        </div>
+        <div class="modal-close-row">
+          <button type="button" class="btn secondary" onclick="closeModal()">Cancel</button>
+          <button type="submit" class="btn">Continue to payment</button>
+        </div>
+      </form>
+    </div></div>
+  `;
+}
+function closeModal(){ document.getElementById('modal-root').innerHTML=''; }
+function submitCustomPay(e){
+  e.preventDefault();
+  const f = new FormData(e.target);
+  closeModal();
+  payNow(Number(f.get('amount')), f.get('purpose'));
+  return false;
+}
+
+async function payNow(amount, purpose){
+  try{
+    const order = await api('/payments/create-order', { method:'POST', body: JSON.stringify({ amount, purpose }) });
+    const rzp = new Razorpay({
+      key: order.keyId,
+      amount: order.amount,
+      currency: order.currency,
+      order_id: order.orderId,
+      name: pgSettings.pgName,
+      description: purpose === 'deposit' ? 'Security deposit' : 'Rent payment',
+      handler: async function(response){
+        try{
+          await api('/payments/verify', { method:'POST', body: JSON.stringify(response) });
+          showToast('Payment confirmed — thank you!');
+          await loadAll();
+        }catch(err){
+          showToast('Payment received but confirmation failed — contact your admin.', true);
+        }
+      },
+      theme: { color: '#202B45' }
+    });
+    rzp.on('payment.failed', function(){ showToast('Payment did not go through. Please try again.', true); });
+    rzp.open();
+  }catch(err){
+    showToast(err.message, true);
+  }
+}
+
+loadAll().then(()=>{
+  const params = new URLSearchParams(location.search);
+  if(params.get('changePassword')==='1'){
+    openChangePasswordModal();
+    showToast('Please set a new password');
+  }
+}).catch(err=>{
+  document.getElementById('app').innerHTML = '<div class="empty" style="padding-top:80px;"><div class="big">Could not load your account</div>'+err.message+'</div>';
+});
+</script>
+</body>
+</html>
